@@ -13,7 +13,9 @@ keywords = ["pymfr", "fluxrope", "mfr", "smfr", "grad-shafranov", "gs"]
 requires-python = ">=3.12"
 dependencies = [
     "array-api-compat>=1.15.0",
+    "beartype>=0.23.1",
     "h5netcdf>=1.8.1",
+    "jaxtyping>=0.3.11",
     "numpy",
     "scipy",
     "tensordict>=0.15.1",

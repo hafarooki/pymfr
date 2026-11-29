@@ -1,11 +1,29 @@
+from typing import Literal, overload
+
 import torch
 
 
+@overload
 def estimate_ht_frame(
-    magnetic_field: torch.tensor,
-    electric_field: torch.tensor,
-    estimate_uncertainty=False,
-):
+    magnetic_field: torch.Tensor,
+    electric_field: torch.Tensor,
+    estimate_uncertainty: Literal[False] = False,
+) -> torch.Tensor: ...
+
+
+@overload
+def estimate_ht_frame(
+    magnetic_field: torch.Tensor,
+    electric_field: torch.Tensor,
+    estimate_uncertainty: Literal[True],
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+def estimate_ht_frame(
+    magnetic_field: torch.Tensor,
+    electric_field: torch.Tensor,
+    estimate_uncertainty: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """
     Estimate the DeHoffman-Teller (HT) frame based on magnetic field and electric field data such that
     the electric field in such a frame is zero.

@@ -1,4 +1,5 @@
 import math
+from collections.abc import Sequence
 from functools import partial
 
 import numpy as np
@@ -6,37 +7,42 @@ import torch
 import torch.nn.functional as F
 import tqdm
 import xarray
+from beartype import beartype
+from jaxtyping import Bool, Float, Integer, Real, Shaped, jaxtyped
 from tensordict import TensorDict
+from torch import Tensor
 
 from pymfr.gradients import minrmsdd
-from pymfr.reconstruct import reconstruct_map
+from pymfr.reconstruct import ReconstructedMap, reconstruct_map
 from pymfr.residue import (
     _calculate_folding_differences,
     _calculate_residue_diff,
 )
 
 
+@jaxtyped(typechecker=beartype)
 def detect_flux_ropes(
-    magnetic_field,
-    velocity,
-    density,
-    gas_pressure,
-    batch_size,
-    window_lengths,
-    window_steps,
-    sample_spacing,
-    magnetic_field_gradient=None,
-    threshold_frame_quality=0.95,
-    threshold_diff=0.3,
-    threshold_fit=0.3,
-    threshold_walen_slope=0.3,
-    threshold_flow_field_alignment=0.8,
-    n_trial_axes=256,
-    max_minrmsdd_angle=10,
-    max_processing_resolution=32,
-    map_resolution=11,
-    device=None,
-    progress_bar=True,
+    *,
+    magnetic_field: Real[np.ndarray | Tensor, "n 3"],
+    velocity: Real[np.ndarray | Tensor, "n 3"],
+    density: Real[np.ndarray | Tensor, " n"],
+    gas_pressure: Real[np.ndarray | Tensor, " n"],
+    batch_size: int,
+    window_lengths: Sequence[int] | Integer[np.ndarray | Tensor, " _"],
+    window_steps: Sequence[int] | Integer[np.ndarray | Tensor, " _"],
+    sample_spacing: float,
+    magnetic_field_gradient: Real[np.ndarray | Tensor, "n 3 3"] | None = None,
+    threshold_frame_quality: float = 0.95,
+    threshold_diff: float = 0.3,
+    threshold_fit: float = 0.3,
+    threshold_walen_slope: float = 0.3,
+    threshold_flow_field_alignment: float | None = 0.8,
+    n_trial_axes: int = 256,
+    max_minrmsdd_angle: float = 10.0,
+    max_processing_resolution: int | None = 32,
+    map_resolution: int = 11,
+    device: str | torch.device | None = None,
+    progress_bar: bool = True,
 ) -> xarray.Dataset:
     """
     MFR detection based on the Grad-Shafranov automated detection algorithm.
@@ -136,15 +142,10 @@ def detect_flux_ropes(
         .to(device)
     )
 
-    assert data["magnetic_field"].shape[1:] == (3,)
-    assert data["velocity"].shape == data["magnetic_field"].shape
-    assert data["density"].shape == data.batch_size
-    assert data["gas_pressure"].shape == data.batch_size
     if magnetic_field_gradient is not None:
         data["magnetic_field_gradient"] = torch.as_tensor(
             magnetic_field_gradient, device=data.device, dtype=data.dtype
         )
-        assert data["magnetic_field_gradient"].shape == data.batch_size + (3, 3)
 
     assert not any(torch.isnan(field).any() for field in data.values()), (
         "Data contains missing values (nan). PyMFR does not automatically handle missing values. Instead, please keep track of which data points contain nans beforehand, interpolate or fill, and then remove flux ropes with intervals containing too many NaNs."
@@ -159,6 +160,10 @@ def detect_flux_ropes(
 
     # accumulates across window sizes: one for each window size, then combined
     output_datasets = []
+
+    # convert to plain ints
+    window_lengths = [int(length) for length in window_lengths]
+    window_steps = [int(step) for step in window_steps]
 
     assert len(set(window_lengths)) == len(window_lengths), (
         "window lengths must be unique"
@@ -199,37 +204,41 @@ def detect_flux_ropes(
     return xarray.concat(output_datasets, dim="event")
 
 
+@jaxtyped(typechecker=beartype)
 def _detect_for_window_length(
-    data,
-    contains_existing,
-    nominal_window_length,
-    nominal_window_step,
-    batch_size,
-    sample_spacing,
-    threshold_frame_quality,
-    threshold_diff,
-    threshold_fit,
-    threshold_walen_slope,
-    threshold_flow_field_alignment,
-    n_trial_axes,
-    max_minrmsdd_angle,
-    max_processing_resolution,
-    map_resolution,
-):
+    *,
+    data: TensorDict,
+    contains_existing: Bool[Tensor, " n"],
+    nominal_window_length: int,
+    nominal_window_step: int,
+    batch_size: int,
+    sample_spacing: float,
+    threshold_frame_quality: float,
+    threshold_diff: float,
+    threshold_fit: float,
+    threshold_walen_slope: float,
+    threshold_flow_field_alignment: float | None,
+    n_trial_axes: int,
+    max_minrmsdd_angle: float,
+    max_processing_resolution: int | None,
+    map_resolution: int,
+) -> xarray.Dataset:
     # detect flux ropes using sliding windows of a single nominal length
     # bundle these together so they can be downsampled and windowed together
     original_timeseries = TensorDict(
         data=data,
-        smooth_angles=_calculate_smooth_angles(data, nominal_window_length),
+        smooth_angles=_calculate_smooth_angles(
+            magnetic_field=data["magnetic_field"], window_length=nominal_window_length
+        ),
         overlaps=contains_existing.to(data.dtype),
         batch_size=data.batch_size,
         device=data.device,
     )
     scaled, window_length, window_step, windows = _downsample_and_window(
-        original_timeseries,
-        nominal_window_length,
-        nominal_window_step,
-        max_processing_resolution,
+        original_timeseries=original_timeseries,
+        nominal_window_length=nominal_window_length,
+        nominal_window_step=nominal_window_step,
+        max_processing_resolution=max_processing_resolution,
     )
 
     # one row per candidate window. each batch processing stage can drop
@@ -246,7 +255,10 @@ def _detect_for_window_length(
 
     # estimate the HT frames
     remaining_sliding_windows["frame"] = _sliding_frames(
-        scaled["data"], window_length, window_step
+        magnetic_field=scaled["data", "magnetic_field"],
+        velocity=scaled["data", "velocity"],
+        window_length=window_length,
+        window_step=window_step,
     )
 
     # first, filter out windows
@@ -263,25 +275,40 @@ def _detect_for_window_length(
     # to reduce memory usage. the later stages are more expensive,
     # hence this approach.
     stages = [
-        partial(
-            _find_and_check_vertical_directions,
+        lambda batch, batch_data: _find_and_check_vertical_directions(
+            frame=batch["frame"],
+            magnetic_field=batch_data["magnetic_field"],
+            magnetic_field_gradient=batch_data.get("magnetic_field_gradient"),
             batch_size=batch_size,
             n_trial_axes=n_trial_axes,
             max_minrmsdd_angle=max_minrmsdd_angle,
         ),
-        partial(
-            _get_frame_quality_mask, threshold_frame_quality=threshold_frame_quality
+        lambda batch, batch_data: _get_frame_quality_mask(
+            frame=batch["frame"],
+            magnetic_field=batch_data["magnetic_field"],
+            velocity=batch_data["velocity"],
+            threshold_frame_quality=threshold_frame_quality,
         ),
-        partial(
-            _find_axes,
+        lambda batch, batch_data: _find_axes(
+            frame=batch["frame"],
+            vertical_direction=batch["vertical_direction"],
+            magnetic_field=batch_data["magnetic_field"],
+            velocity=batch_data["velocity"],
+            density=batch_data["density"],
+            gas_pressure=batch_data["gas_pressure"],
+            magnetic_field_gradient=batch_data.get("magnetic_field_gradient"),
             threshold_diff=threshold_diff,
             threshold_walen_slope=threshold_walen_slope,
             threshold_flow_field_alignment=threshold_flow_field_alignment,
             n_trial_axes=n_trial_axes,
             max_minrmsdd_angle=max_minrmsdd_angle,
         ),
-        partial(
-            _validate_map,
+        lambda batch, batch_data: _validate_map(
+            axis=batch["axis"],
+            frame=batch["frame"],
+            walen_slope=batch["walen_slope"],
+            magnetic_field=batch_data["magnetic_field"],
+            gas_pressure=batch_data["gas_pressure"],
             nominal_window_length=nominal_window_length,
             sample_spacing=sample_spacing,
             threshold_fit=threshold_fit,
@@ -291,9 +318,8 @@ def _detect_for_window_length(
     for stage in stages:
         passed = []
         for batch in remaining_sliding_windows.split(batch_size):
-            mask, results = stage(
-                batch, windows["samples", "data"][batch["window_index"]]
-            )
+            batch_data = windows["samples", "data"][batch["window_index"]]
+            mask, results = stage(batch, batch_data)
             batch.update(results)
             passed.append(batch[mask])
         remaining_sliding_windows = torch.cat(passed)
@@ -333,7 +359,8 @@ def _detect_for_window_length(
     return _to_dataset(remaining_sliding_windows)
 
 
-def _to_dataset(windows):
+@jaxtyped(typechecker=beartype)
+def _to_dataset(windows: TensorDict) -> xarray.Dataset:
     # convert the detected windows, a TensorDict with batch size (event,), into
     # the output dataset of detect_flux_ropes
     data = windows.cpu().numpy()
@@ -479,9 +506,10 @@ def _to_dataset(windows):
     )
 
 
-def _calculate_smooth_angles(data, window_length):
-    magnetic_field = data["magnetic_field"]
-
+@jaxtyped(typechecker=beartype)
+def _calculate_smooth_angles(
+    *, magnetic_field: Float[Tensor, "time 3"], window_length: int
+) -> Float[Tensor, " time"]:
     kernel_size = max(window_length // 10, 1)
 
     if kernel_size % 2 == 0:
@@ -499,12 +527,14 @@ def _calculate_smooth_angles(data, window_length):
     return (F.normalize(smoothed, dim=1) * F.normalize(magnetic_field)).sum(dim=1)
 
 
+@jaxtyped(typechecker=beartype)
 def _downsample_and_window(
-    original_timeseries,
-    nominal_window_length,
-    nominal_window_step,
-    max_processing_resolution,
-):
+    *,
+    original_timeseries: TensorDict,
+    nominal_window_length: int,
+    nominal_window_step: int,
+    max_processing_resolution: int | None,
+) -> tuple[TensorDict, int, int, TensorDict]:
     """
     downsample timeseries so that a window of nominal_window_length
     samples spans at most max_processing_resolution samples, then split it
@@ -591,7 +621,10 @@ def _downsample_and_window(
     return downsampled_timeseries, window_length, window_step, windows
 
 
-def _downsample(field: torch.Tensor, kernel_size, scale_factor) -> torch.Tensor:
+@jaxtyped(typechecker=beartype)
+def _downsample(
+    field: Float[Tensor, " time *channel"], *, kernel_size: int, scale_factor: float
+) -> Float[Tensor, " new_time *channel"]:
     """
     average field, shape (time, ...), over blocks of kernel_size samples, then
     linearly resample the result by scale_factor
@@ -617,10 +650,14 @@ def _downsample(field: torch.Tensor, kernel_size, scale_factor) -> torch.Tensor:
     return time_first.reshape(time_first.shape[0], *field.shape[1:])
 
 
-def _sliding_frames(data, window_length, window_step):
-    magnetic_field = data["magnetic_field"]
-    velocity = data["velocity"]
-
+@jaxtyped(typechecker=beartype)
+def _sliding_frames(
+    *,
+    magnetic_field: Float[Tensor, "time 3"],
+    velocity: Float[Tensor, "time 3"],
+    window_length: int,
+    window_step: int,
+) -> Float[Tensor, "window 3"]:
     electric_field = -torch.cross(velocity, magnetic_field, dim=-1)
 
     Bx, By, Bz = magnetic_field[..., 0], magnetic_field[..., 1], magnetic_field[..., 2]
@@ -636,7 +673,7 @@ def _sliding_frames(data, window_length, window_step):
             3,
             3,
         ),
-        device=data.device,
+        device=magnetic_field.device,
         dtype=magnetic_field.dtype,
     )
     for i in range(3):
@@ -654,37 +691,41 @@ def _sliding_frames(data, window_length, window_step):
         # lstsq appears to be buggy on GPU so do it on CPU if it fails
         frames = torch.linalg.lstsq(
             coefficient_matrix.cpu(), dependent_values.cpu()
-        ).solution.to(data.device)
+        ).solution.to(magnetic_field.device)
 
     return frames
 
 
+@jaxtyped(typechecker=beartype)
 def _find_and_check_vertical_directions(
-    batch, batch_data, batch_size, n_trial_axes, max_minrmsdd_angle
-):
+    *,
+    frame: Float[Tensor, "batch 3"],
+    magnetic_field: Float[Tensor, "batch time 3"],
+    batch_size: int,
+    n_trial_axes: int,
+    max_minrmsdd_angle: float,
+    magnetic_field_gradient: Float[Tensor, "batch time 3 3"] | None,
+) -> tuple[Bool[Tensor, " batch"], dict[str, Float[Tensor, "batch 3"]]]:
     """
     estimate the flux rope y-axis of each window, and keep only the windows
     where the field component along it changes sign exactly once
     """
-    batch_magnetic_field = batch_data["magnetic_field"]
-    window_frames = batch["frame"]
-
-    if len(batch) == 0:
+    if len(frame) == 0:
         # avg_pool1d rejects an empty batch, so return empty results
-        return torch.zeros(0, dtype=torch.bool, device=batch.device), {
-            "vertical_direction": torch.zeros_like(window_frames)
+        return torch.zeros(0, dtype=torch.bool, device=frame.device), {
+            "vertical_direction": torch.zeros_like(frame)
         }
 
-    window_avg_field_strength = torch.norm(batch_magnetic_field, dim=-1).mean(dim=-1)
+    window_avg_field_strength = torch.norm(magnetic_field, dim=-1).mean(dim=-1)
 
     # trapezoid-integral mean of each window's field
     # L samples -> L - 1 gaps
-    window_avg_field = torch.trapezoid(batch_magnetic_field, dim=-2) / (
-        batch_magnetic_field.shape[-2] - 1
+    window_avg_field = torch.trapezoid(magnetic_field, dim=-2) / (
+        magnetic_field.shape[-2] - 1
     )
 
     avg_field_direction = F.normalize(window_avg_field, dim=-1)
-    path_direction = -F.normalize(window_frames, dim=-1)
+    path_direction = -F.normalize(frame, dim=-1)
     cross_product = torch.cross(avg_field_direction, path_direction, dim=-1)
     vertical_directions = F.normalize(cross_product, dim=-1)
 
@@ -702,11 +743,16 @@ def _find_and_check_vertical_directions(
     too_close_indices = torch.nonzero(too_close).flatten()
 
     if len(too_close_indices) > 0:
-        too_close_batch_data = batch_data[too_close_indices]
+        too_close_field = magnetic_field[too_close_indices]
+        too_close_gradient = (
+            None
+            if magnetic_field_gradient is None
+            else magnetic_field_gradient[too_close_indices]
+        )
         too_close_mean_directions = avg_field_direction.index_select(
             0, too_close_indices
         )
-        too_close_frames = window_frames.index_select(0, too_close_indices)
+        too_close_frames = frame.index_select(0, too_close_indices)
         too_close_path_directions = path_direction.index_select(0, too_close_indices)
 
         # basis vectors will be the ones with the lowest component value in too_close_path_direction,
@@ -778,16 +824,18 @@ def _find_and_check_vertical_directions(
             axis_batch_step, dim=1
         ):
             # broadcast view pairing each field with each trial direction
-            axis_batch_field = (
-                too_close_batch_data["magnetic_field"]
-                .unsqueeze(1)
-                .expand(-1, axis_batch_directions.shape[1], -1, -1)
+            axis_batch_field = too_close_field.unsqueeze(1).expand(
+                -1, axis_batch_directions.shape[1], -1, -1
             )
             axis_batch_potential = _calculate_normalized_potential(
-                axis_batch_field, axis_batch_directions
+                magnetic_field=axis_batch_field,
+                vertical_directions=axis_batch_directions,
             )
             axis_batch_inflection_mask = (
-                _is_good_vertical_component(axis_batch_field, axis_batch_directions)
+                _is_good_vertical_component(
+                    magnetic_field=axis_batch_field,
+                    vertical_directions=axis_batch_directions,
+                )
             ) & (
                 torch.abs(axis_batch_potential[..., -1])
                 < torch.abs(axis_batch_potential).amax(dim=-1) * 0.1
@@ -801,18 +849,20 @@ def _find_and_check_vertical_directions(
 
             if torch.any(axis_batch_inflection_mask):
                 axis_batch_gradient = None
-                if "magnetic_field_gradient" in too_close_batch_data:
+                if too_close_gradient is not None:
                     axis_batch_gradient = (
-                        too_close_batch_data["magnetic_field_gradient"]
-                        .unsqueeze(1)
-                        .expand(-1, axis_batch_directions.shape[1], -1, -1, -1)
+                        too_close_gradient.unsqueeze(1).expand(
+                            -1, axis_batch_directions.shape[1], -1, -1, -1
+                        )
                     )[axis_batch_inflection_mask]
                 axis_batch_min_residue[axis_batch_inflection_mask] = (
                     _minimize_axis_residue(
-                        axis_batch_field[axis_batch_inflection_mask],
-                        axis_batch_directions[axis_batch_inflection_mask],
-                        axis_batch_potential[axis_batch_inflection_mask],
-                        n_trial_axes,
+                        magnetic_field=axis_batch_field[axis_batch_inflection_mask],
+                        vertical_directions=axis_batch_directions[
+                            axis_batch_inflection_mask
+                        ],
+                        potential=axis_batch_potential[axis_batch_inflection_mask],
+                        n_trial_axes=n_trial_axes,
                         magnetic_field_gradient=axis_batch_gradient,
                         max_minrmsdd_angle=max_minrmsdd_angle,
                     )[1]
@@ -829,20 +879,23 @@ def _find_and_check_vertical_directions(
         ).squeeze(1)
         vertical_directions[too_close_indices] = best
 
-    return _is_good_vertical_component(batch_magnetic_field, vertical_directions), {
-        "vertical_direction": vertical_directions
-    }
+    return _is_good_vertical_component(
+        magnetic_field=magnetic_field, vertical_directions=vertical_directions
+    ), {"vertical_direction": vertical_directions}
 
 
-def _calculate_normalized_potential(magnetic_field, vertical_directions):
+@jaxtyped(typechecker=beartype)
+def _calculate_normalized_potential(
+    *,
+    magnetic_field: Float[Tensor, "*batch time 3"],
+    vertical_directions: Float[Tensor, "*batch 3"],
+) -> Float[Tensor, "*batch time"]:
     # calculate the A array/magnetic flux function/potential using $A(x) = -\int_{x_0}^x B_y dx$
-    batch_magnetic_field_y = (
-        magnetic_field @ vertical_directions.unsqueeze(-1)
-    ).squeeze(-1)
+    magnetic_field_y = (magnetic_field @ vertical_directions.unsqueeze(-1)).squeeze(-1)
     unscaled_potential = torch.zeros(
-        batch_magnetic_field_y.shape, device=batch_magnetic_field_y.device
+        magnetic_field_y.shape, device=magnetic_field_y.device
     )
-    unscaled_potential[..., 1:] = torch.cumulative_trapezoid(batch_magnetic_field_y)
+    unscaled_potential[..., 1:] = torch.cumulative_trapezoid(magnetic_field_y)
 
     # use the potential peaks as the inflection points
     inflection_points = unscaled_potential[..., 1:-1].abs().argmax(dim=-1) + 1
@@ -853,7 +906,12 @@ def _calculate_normalized_potential(magnetic_field, vertical_directions):
     return normalized_potential
 
 
-def _is_good_vertical_component(magnetic_field, vertical_directions):
+@jaxtyped(typechecker=beartype)
+def _is_good_vertical_component(
+    *,
+    magnetic_field: Float[Tensor, "*batch time 3"],
+    vertical_directions: Float[Tensor, "*batch 3"],
+) -> Bool[Tensor, "*batch"]:
     magnetic_field_y = torch.einsum(
         "...tc,...c->...t", magnetic_field, vertical_directions
     )
@@ -879,14 +937,16 @@ def _is_good_vertical_component(magnetic_field, vertical_directions):
     return single_stationary_point
 
 
+@jaxtyped(typechecker=beartype)
 def _minimize_axis_residue(
-    magnetic_field,
-    vertical_directions,
-    potential,
-    n_trial_axes,
-    magnetic_field_gradient=None,
-    max_minrmsdd_angle=None,
-):
+    *,
+    magnetic_field: Float[Tensor, "batch time 3"],
+    vertical_directions: Float[Tensor, "batch 3"],
+    potential: Float[Tensor, "batch time"],
+    n_trial_axes: int,
+    magnetic_field_gradient: Float[Tensor, "batch time 3 3"] | None,
+    max_minrmsdd_angle: float,
+) -> tuple[Float[Tensor, "batch 3"], Float[Tensor, " batch"], Float[Tensor, "batch 3"]]:
     """
     returns (optimal_axes, residue, minrmsdd); if magnetic_field_gradient is given,
     only trial axes within max_minrmsdd_angle degrees of the minrmsdd are considered
@@ -918,7 +978,9 @@ def _minimize_axis_residue(
     # This is because gas pressure error diff is not affected by rotations about the y axis
     # unlike Bz, which depends on the axis orientation
     # Bz itself is conserved along field lines, and this way we can compare the SIGN of Bz as well
-    error_diff_axis = _calculate_residue_map(magnetic_field, trial_axes, potential)
+    error_diff_axis = _calculate_residue_map(
+        magnetic_field=magnetic_field, trial_axes=trial_axes, potential=potential
+    )
 
     if magnetic_field_gradient is not None:
         axis_minrmsdd = minrmsdd(magnetic_field_gradient)
@@ -941,7 +1003,13 @@ def _minimize_axis_residue(
     return optimal_axes, residue, axis_minrmsdd
 
 
-def _calculate_residue_map(magnetic_field, trial_axes, potential):
+@jaxtyped(typechecker=beartype)
+def _calculate_residue_map(
+    *,
+    magnetic_field: Float[Tensor, "batch time 3"],
+    trial_axes: Float[Tensor, "batch trial 3"],
+    potential: Float[Tensor, "batch time"],
+) -> Float[Tensor, "batch trial"]:
     difference_vectors = torch.stack(
         [
             _calculate_folding_differences(potential, magnetic_field[:, :, i])
@@ -960,18 +1028,31 @@ def _calculate_residue_map(magnetic_field, trial_axes, potential):
     return error_diff
 
 
-def _get_frame_quality_mask(batch, batch_data, threshold_frame_quality):
+@jaxtyped(typechecker=beartype)
+def _get_frame_quality_mask(
+    *,
+    frame: Float[Tensor, "batch 3"],
+    magnetic_field: Float[Tensor, "batch time 3"],
+    velocity: Float[Tensor, "batch time 3"],
+    threshold_frame_quality: float,
+) -> tuple[Bool[Tensor, " batch"], dict[str, Float[Tensor, " batch"]]]:
     frame_quality = _calculate_frame_quality(
-        batch["frame"], batch_data["magnetic_field"], batch_data["velocity"]
+        frame=frame, magnetic_field=magnetic_field, velocity=velocity
     )
     return frame_quality > threshold_frame_quality, {"frame_quality": frame_quality}
 
 
-def _calculate_frame_quality(frames, magnetic_field, velocity):
+@jaxtyped(typechecker=beartype)
+def _calculate_frame_quality(
+    *,
+    frame: Float[Tensor, "batch 3"],
+    magnetic_field: Float[Tensor, "batch time 3"],
+    velocity: Float[Tensor, "batch time 3"],
+) -> Float[Tensor, " batch"]:
     electric_field = -torch.cross(velocity, magnetic_field, dim=-1)
 
     remaining_electric_field = -torch.cross(
-        velocity - frames.unsqueeze(1), magnetic_field, dim=2
+        velocity - frame.unsqueeze(1), magnetic_field, dim=2
     )
 
     frame_error = (remaining_electric_field**2).sum(dim=2).mean(dim=1) / (
@@ -982,35 +1063,42 @@ def _calculate_frame_quality(frames, magnetic_field, velocity):
     return frame_quality
 
 
+@jaxtyped(typechecker=beartype)
 def _find_axes(
-    batch,
-    batch_data,
-    threshold_walen_slope,
-    threshold_flow_field_alignment,
-    threshold_diff,
-    n_trial_axes,
-    max_minrmsdd_angle,
-):
-    batch_normalized_potential = _calculate_normalized_potential(
-        batch_data["magnetic_field"], batch["vertical_direction"]
+    *,
+    frame: Float[Tensor, "batch 3"],
+    vertical_direction: Float[Tensor, "batch 3"],
+    magnetic_field: Float[Tensor, "batch time 3"],
+    velocity: Float[Tensor, "batch time 3"],
+    density: Float[Tensor, "batch time"],
+    gas_pressure: Float[Tensor, "batch time"],
+    magnetic_field_gradient: Float[Tensor, "batch time 3 3"] | None,
+    threshold_walen_slope: float,
+    threshold_flow_field_alignment: float | None,
+    threshold_diff: float,
+    n_trial_axes: int,
+    max_minrmsdd_angle: float,
+) -> tuple[
+    Bool[Tensor, " batch"],
+    dict[str, Float[Tensor, " batch"] | Float[Tensor, "batch 3"]],
+]:
+    normalized_potential = _calculate_normalized_potential(
+        magnetic_field=magnetic_field, vertical_directions=vertical_direction
     )
 
-    batch_axes, axis_residue, batch_minrmsdd = _minimize_axis_residue(
-        batch_data["magnetic_field"],
-        batch["vertical_direction"],
-        batch_normalized_potential,
-        n_trial_axes,
-        magnetic_field_gradient=batch_data.get("magnetic_field_gradient", None),
+    axes, axis_residue, minrmsdd_directions = _minimize_axis_residue(
+        magnetic_field=magnetic_field,
+        vertical_directions=vertical_direction,
+        potential=normalized_potential,
+        n_trial_axes=n_trial_axes,
+        magnetic_field_gradient=magnetic_field_gradient,
         max_minrmsdd_angle=max_minrmsdd_angle,
     )
 
-    axial_component = (batch_data["magnetic_field"] * batch_axes[:, None]).sum(-1)
+    axial_component = (magnetic_field * axes[:, None]).sum(-1)
 
     walen_slope, flow_field_alignment = _calculate_walen_slope(
-        batch["frame"],
-        batch_data["magnetic_field"],
-        batch_data["density"],
-        batch_data["velocity"],
+        frame=frame, magnetic_field=magnetic_field, density=density, velocity=velocity
     )
     walen_slope_mask = torch.abs(walen_slope) <= threshold_walen_slope
 
@@ -1025,22 +1113,19 @@ def _find_axes(
     ).unsqueeze(1)
 
     transverse_pressure = _calculate_transverse_pressure(
-        torch.linalg.norm(batch_data["magnetic_field"], dim=-1),
-        axial_component,
-        batch_data["gas_pressure"],
-        alpha,
+        B_magnitude=torch.linalg.norm(magnetic_field, dim=-1),
+        B_transverse=axial_component,
+        Pgas=gas_pressure,
+        alpha=alpha,
     )
 
-    error_diff = _calculate_residue_diff(
-        batch_normalized_potential, transverse_pressure
-    )
+    error_diff = _calculate_residue_diff(normalized_potential, transverse_pressure)
     Bz_fluctuation = axial_component - axial_component.mean(dim=-1, keepdims=True)
     pressure_fluctuation = transverse_pressure - transverse_pressure.mean(
         dim=-1, keepdims=True
     )
-    potential_fluctuation = (
-        batch_normalized_potential
-        - batch_normalized_potential.mean(dim=-1, keepdims=True)
+    potential_fluctuation = normalized_potential - normalized_potential.mean(
+        dim=-1, keepdims=True
     )
     Bz_sign = torch.sign(
         (Bz_fluctuation * potential_fluctuation).sum(dim=-1)
@@ -1061,21 +1146,28 @@ def _find_axes(
     )
 
     return mask, {
-        "axis": batch_axes,
-        "minrmsdd": batch_minrmsdd,
+        "axis": axes,
+        "minrmsdd": minrmsdd_directions,
         "residue_diff": error_diff,
         "walen_slope": walen_slope,
         "flow_field_alignment": flow_field_alignment,
     }
 
 
-def _calculate_walen_slope(batch_frames, magnetic_field, density, velocity):
+@jaxtyped(typechecker=beartype)
+def _calculate_walen_slope(
+    *,
+    frame: Float[Tensor, "batch 3"],
+    magnetic_field: Float[Tensor, "batch time 3"],
+    density: Float[Tensor, "batch time"],
+    velocity: Float[Tensor, "batch time 3"],
+) -> tuple[Float[Tensor, " batch"], Float[Tensor, " batch"]]:
     # alfven velocity is calculated based on v_A = |B|/sqrt(n_p m_p mu_0)
     # constant factor 21.8114 assumes B in nT, n_p in cm^-3, v_A in km/s
     alfven_velocity = (magnetic_field / torch.sqrt(density.unsqueeze(-1))) * 21.8114
     alfven_velocity = torch.where(density[:, :, None] == 0, torch.inf, alfven_velocity)
 
-    remaining_flow = velocity - batch_frames.unsqueeze(1)
+    remaining_flow = velocity - frame.unsqueeze(1)
 
     # simple linear regression slope with y intercept fixed at 0
     walen_slope = (remaining_flow.flatten(1) * alfven_velocity.flatten(1)).sum(
@@ -1098,7 +1190,14 @@ def _calculate_walen_slope(batch_frames, magnetic_field, density, velocity):
     return walen_slope, field_alignment
 
 
-def _calculate_transverse_pressure(B_magnitude, B_transverse, Pgas, alpha):
+@jaxtyped(typechecker=beartype)
+def _calculate_transverse_pressure(
+    *,
+    B_magnitude: Float[Tensor, "batch time"],
+    B_transverse: Float[Tensor, "batch time"],
+    Pgas: Float[Tensor, "batch time"],
+    alpha: Float[Tensor, "batch 1"],
+) -> Float[Tensor, "batch time"]:
     transverse_magnetic_pressure = (
         (B_transverse * 1e-9) ** 2 / (2 * 1.25663706212e-6) * 1e9
     )
@@ -1117,42 +1216,42 @@ def _calculate_transverse_pressure(B_magnitude, B_transverse, Pgas, alpha):
     return transverse_pressure
 
 
+@jaxtyped(typechecker=beartype)
 def _validate_map(
-    batch,
-    batch_data,
-    nominal_window_length,
-    sample_spacing,
-    threshold_fit,
-    map_resolution,
-):
-    if len(batch) == 0:
+    *,
+    axis: Float[Tensor, "batch 3"],
+    frame: Float[Tensor, "batch 3"],
+    walen_slope: Float[Tensor, " batch"],
+    magnetic_field: Float[Tensor, "batch time 3"],
+    gas_pressure: Float[Tensor, "batch time"],
+    nominal_window_length: int,
+    sample_spacing: float,
+    threshold_fit: float,
+    map_resolution: int,
+) -> tuple[Bool[Tensor, " batch"], dict[str, Shaped[Tensor, "batch ..."]]]:
+    if len(axis) == 0:
         # the reconstruction can't handle an empty batch, so explicitly define the empty-case result
-        empty_map = torch.zeros(
-            (0, map_resolution, map_resolution), device=batch.device
-        )
+        empty_map = torch.zeros((0, map_resolution, map_resolution), device=axis.device)
         empty_vector_map = torch.zeros(
-            (0, map_resolution, map_resolution, 3), device=batch.device
+            (0, map_resolution, map_resolution, 3), device=axis.device
         )
-        return torch.zeros(0, dtype=torch.bool, device=batch.device), {
+        return torch.zeros(0, dtype=torch.bool, device=axis.device), {
             "map_Az": empty_map,
             "map_B": empty_vector_map,
             "map_J": empty_vector_map,
             "map_core_mask": empty_map.to(torch.bool),
-            "residue_fit": torch.zeros(0, device=batch.device),
+            "residue_fit": torch.zeros(0, device=axis.device),
         }
 
-    batch_axes = batch["axis"]
-    batch_frames = batch["frame"]
-    batch_walen_slope = batch["walen_slope"]
-
     reconstructed_map = _generate_map(
-        batch_data,
-        batch_axes,
-        batch_frames,
-        batch_walen_slope,
-        nominal_window_length,
-        sample_spacing,
-        map_resolution,
+        magnetic_field=magnetic_field,
+        gas_pressure=gas_pressure,
+        axis=axis,
+        frame=frame,
+        walen_slope=walen_slope,
+        nominal_window_length=nominal_window_length,
+        sample_spacing=sample_spacing,
+        map_resolution=map_resolution,
     )
 
     y_observed = reconstructed_map.magnetic_potential.shape[-2] // 2
@@ -1242,39 +1341,39 @@ def _validate_map(
     }
 
 
+@jaxtyped(typechecker=beartype)
 def _generate_map(
-    data,
-    axes,
-    frames,
-    walen_slope,
-    nominal_window_length,
-    sample_spacing,
-    map_resolution,
-):
-    batch_magnetic_field = data["magnetic_field"]
-    batch_gas_pressure = data["gas_pressure"]
-
+    *,
+    magnetic_field: Float[Tensor, "batch time 3"],
+    gas_pressure: Float[Tensor, "batch time"],
+    axis: Float[Tensor, "batch 3"],
+    frame: Float[Tensor, "batch 3"],
+    walen_slope: Float[Tensor, " batch"],
+    nominal_window_length: int,
+    sample_spacing: float,
+    map_resolution: int,
+) -> ReconstructedMap:
     alpha = walen_slope**2
 
     time_elapsed = nominal_window_length * sample_spacing
     dx_dt = torch.linalg.norm(
-        frames - (frames * axes).sum(dim=-1, keepdims=True) * axes, dim=-1
+        frame - (frame * axis).sum(dim=-1, keepdims=True) * axis, dim=-1
     )
 
-    dt = time_elapsed / batch_magnetic_field.shape[-2]
+    dt = time_elapsed / magnetic_field.shape[-2]
     dx = dx_dt * dt
 
     x_axis = F.normalize(
-        -(frames - (frames * axes).sum(dim=-1, keepdim=True) * axes), dim=-1
+        -(frame - (frame * axis).sum(dim=-1, keepdim=True) * axis), dim=-1
     )
-    y_axis = F.normalize(torch.cross(axes, x_axis, dim=-1), dim=-1)
-    basis = torch.stack([x_axis, y_axis, axes], dim=-1)
+    y_axis = F.normalize(torch.cross(axis, x_axis, dim=-1), dim=-1)
+    basis = torch.stack([x_axis, y_axis, axis], dim=-1)
 
-    input_B = batch_magnetic_field @ basis
+    input_B = magnetic_field @ basis
 
     reconstructed_map = reconstruct_map(
         input_B,
-        batch_gas_pressure,
+        gas_pressure,
         alpha=alpha,
         sample_spacing=dx,
         poly_order=3,
