@@ -347,7 +347,7 @@ def _detect_for_window_length(
     axes = remaining_sliding_windows["axis"]
 
     dx_dt = torch.linalg.norm(
-        frames - (frames * axes).sum(dim=-1, keepdims=True) * axes,
+        frames - (frames * axes).sum(dim=-1, keepdim=True) * axes,
         dim=-1,
     )
     remaining_sliding_windows["window_length"] = torch.full_like(
@@ -957,7 +957,7 @@ def _minimize_axis_residue(
     # ensure perpendicular to vertical direction
     initial_guess = (
         initial_guess
-        - (initial_guess * vertical_directions).sum(dim=-1, keepdims=True)
+        - (initial_guess * vertical_directions).sum(dim=-1, keepdim=True)
         * vertical_directions
     )
     initial_axes = F.normalize(initial_guess, dim=-1)
@@ -1120,12 +1120,12 @@ def _find_axes(
     )
 
     error_diff = _calculate_residue_diff(normalized_potential, transverse_pressure)
-    Bz_fluctuation = axial_component - axial_component.mean(dim=-1, keepdims=True)
+    Bz_fluctuation = axial_component - axial_component.mean(dim=-1, keepdim=True)
     pressure_fluctuation = transverse_pressure - transverse_pressure.mean(
-        dim=-1, keepdims=True
+        dim=-1, keepdim=True
     )
     potential_fluctuation = normalized_potential - normalized_potential.mean(
-        dim=-1, keepdims=True
+        dim=-1, keepdim=True
     )
     Bz_sign = torch.sign(
         (Bz_fluctuation * potential_fluctuation).sum(dim=-1)
@@ -1357,7 +1357,7 @@ def _generate_map(
 
     time_elapsed = nominal_window_length * sample_spacing
     dx_dt = torch.linalg.norm(
-        frame - (frame * axis).sum(dim=-1, keepdims=True) * axis, dim=-1
+        frame - (frame * axis).sum(dim=-1, keepdim=True) * axis, dim=-1
     )
 
     dt = time_elapsed / magnetic_field.shape[-2]
