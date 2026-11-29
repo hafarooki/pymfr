@@ -114,8 +114,6 @@ def gold_hoyle(
         Gold, T., & Hoyle, F. (1960). On the origin of solar flares. MNRAS,
         120, 89-105. https://doi.org/10.1093/mnras/120.2.89
     """
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
     denom = 1 + T0**2 * (x**2 + y**2)
     Bz = B0 / denom
     Bx = -B0 * T0 * y / denom
