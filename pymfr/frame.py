@@ -1,6 +1,11 @@
 from typing import Literal, overload
 
+import numpy as np
 import torch
+from array_api_compat import array_namespace
+from beartype import beartype
+from jaxtyping import Float, jaxtyped
+from torch import Tensor
 
 
 @overload
@@ -131,6 +136,46 @@ def estimate_ht2d_frame(
 
     frames = torch.cross(axes, (solutions @ axes.unsqueeze(-1)).squeeze(-1), dim=-1)
     return frames
+
+
+@jaxtyped(typechecker=beartype)
+def flux_rope_rotation[T: (np.ndarray, Tensor)](
+    axis: Float[T, "*batch 3"],
+    comoving_velocity: Float[T, "*batch 3"],
+) -> Float[T, "*batch 3 3"]:
+    """Compute rotation matrices for rotating into flux rope coordinates.
+
+    Flux rope coordinate system: 
+    - x: spacecraft path in the cross section
+    - y: vertical direction of the cross section
+    - z: flux rope axis
+
+    The rotation has dimensions (xyz, ijk), where ijk is the coordinate
+    system of `axis` and `comoving_velocity`. `rotation @ v` maps a column
+    vector from ijk to xyz.
+
+    Args:
+        axis: Flux rope axis unit vector.
+        comoving_velocity: Flux rope velocity in the same coordinate system as
+            `axis`. Must not be parallel to `axis`.
+
+    Returns:
+        Rotation matrices.
+    """
+    xp = array_namespace(axis, comoving_velocity)
+
+    def normalize(v):
+        return v / xp.linalg.vector_norm(v, axis=-1, keepdims=True)
+
+    z_axis = normalize(axis)
+    x_axis = normalize(
+        -(
+            comoving_velocity
+            - xp.sum(comoving_velocity * z_axis, axis=-1, keepdims=True) * z_axis
+        )
+    )
+    y_axis = xp.linalg.cross(z_axis, x_axis)
+    return xp.stack([x_axis, y_axis, z_axis], axis=-2)
 
 
 def _covariance(a, b):

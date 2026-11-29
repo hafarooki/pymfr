@@ -12,6 +12,7 @@ from jaxtyping import Bool, Float, Integer, Real, Shaped, jaxtyped
 from tensordict import TensorDict
 from torch import Tensor
 
+from pymfr.frame import flux_rope_rotation
 from pymfr.gradients import minrmsdd
 from pymfr.reconstruct import ReconstructedMap, reconstruct_map
 from pymfr.residue import (
@@ -19,6 +20,7 @@ from pymfr.residue import (
     _calculate_residue_diff,
 )
 
+# TODO google-style docstrings
 
 @jaxtyped(typechecker=beartype)
 def detect_flux_ropes(
@@ -1365,13 +1367,9 @@ def _generate_map(
     dt = time_elapsed / magnetic_field.shape[-2]
     dx = dx_dt * dt
 
-    x_axis = F.normalize(
-        -(frame - (frame * axis).sum(dim=-1, keepdim=True) * axis), dim=-1
-    )
-    y_axis = F.normalize(torch.cross(axis, x_axis, dim=-1), dim=-1)
-    basis = torch.stack([x_axis, y_axis, axis], dim=-1)
+    rotation = flux_rope_rotation(axis, frame)
 
-    input_B = magnetic_field @ basis
+    input_B = torch.einsum("bxi,bti->btx", rotation, magnetic_field)
 
     reconstructed_map = reconstruct_map(
         input_B,
