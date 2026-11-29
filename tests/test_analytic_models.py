@@ -1,6 +1,8 @@
 import numpy as np
 import pytest
 import scipy.special
+from beartype import beartype
+from jaxtyping import Float, TypeCheckError, jaxtyped
 from pymfr.analytic_models import (
     circular_boundary_crossings,
     elliptical_boundary_crossings,
@@ -29,6 +31,108 @@ def test_gold_hoyle():
     By = np.cos(angle) * Bphi
     Bz = B0 / (1 + T0**2 * r**2)
     assert gold_hoyle(x=x, y=y, B0=B0, T0=T0) == approx((Bx, By, Bz))
+
+
+# Claude: (x, y, first param, second param) shapes; None means a python float
+BROADCAST_SHAPES = [
+    pytest.param((4, 5), (4, 5), (4, 5), (4, 5), id="all-equal"),
+    pytest.param((4, 5), (4, 5), (4, 1), (4, 1), id="per-event-params"),
+    pytest.param((1, 5), (1, 5), (4, 1), (4, 1), id="mutual-broadcast"),
+    pytest.param((4, 5), (4, 5), (5,), (1, 5), id="trailing-params"),
+    pytest.param((4, 5), None, None, (4, 1), id="mixed-floats"),
+    pytest.param((5,), (5,), (3, 4, 1), (4, 1), id="extra-leading-dims"),
+]
+
+BROADCAST_MODELS = [
+    pytest.param(gold_hoyle, ("B0", "T0"), id="gold_hoyle"),
+    pytest.param(lundquist, ("alpha", "B0"), id="lundquist"),
+]
+
+
+def _random_arg(rng, shape):
+    if shape is None:
+        return float(rng.uniform(0.5, 2))
+    return rng.uniform(0.5, 2, size=shape)
+
+
+# TODO : AI stub
+@pytest.mark.parametrize("model, param_names", BROADCAST_MODELS)
+@pytest.mark.parametrize("x_shape, y_shape, p1_shape, p2_shape", BROADCAST_SHAPES)
+def test_broadcast_matches_loop(model, param_names, x_shape, y_shape, p1_shape, p2_shape):
+    rng = np.random.default_rng(0)
+    names = ("x", "y", *param_names)
+    shapes = (x_shape, y_shape, p1_shape, p2_shape)
+    kwargs = {n: _random_arg(rng, s) for n, s in zip(names, shapes)}
+
+    broadcast = model(**kwargs)
+
+    # Claude: reference evaluates one point at a time with python floats
+    expanded = np.broadcast_arrays(*kwargs.values())
+    batch_shape = expanded[0].shape
+    looped = np.array(
+        [
+            model(**{n: float(v) for n, v in zip(names, point)})
+            for point in zip(*(a.ravel() for a in expanded))
+        ]
+    ).reshape(*batch_shape, 3)
+
+    assert broadcast.shape == (*batch_shape, 3)
+    assert broadcast == approx(looped)
+
+
+# TODO : AI stub
+@pytest.mark.parametrize("model, param_names", BROADCAST_MODELS)
+@pytest.mark.parametrize("param_shape", [(3,), (4, 2), (2, 4, 5)])
+def test_broadcast_rejects_incompatible_shapes(model, param_names, param_shape):
+    p1, p2 = param_names
+    with pytest.raises(TypeCheckError):
+        model(
+            x=np.ones((4, 5)),
+            y=np.ones((4, 5)),
+            **{p1: np.ones(param_shape), p2: 1.0},
+        )
+
+
+# Claude: the models rely on jaxtyping behavior for "#*batch" that its docs don't
+# Claude: spell out; these pin it so a jaxtyping upgrade that changes it fails here.
+def _broadcast_contract(out_batch_shape):
+    @jaxtyped(typechecker=beartype)
+    def f(
+        a: Float[np.ndarray, "#*batch"], b: Float[np.ndarray, "#*batch"]
+    ) -> Float[np.ndarray, "*batch 3"]:
+        return np.zeros((*out_batch_shape, 3))
+
+    return f
+
+
+# TODO : AI stub
+@pytest.mark.parametrize(
+    "a_shape, b_shape, out_batch_shape",
+    [
+        ((4, 5), (4, 5), (4, 5)),
+        ((4, 1), (1, 5), (4, 5)),
+        ((4, 5), (5,), (4, 5)),
+        ((4, 5), (), (4, 5)),
+    ],
+)
+def test_jaxtyping_accepts_broadcast_return(a_shape, b_shape, out_batch_shape):
+    _broadcast_contract(out_batch_shape)(np.ones(a_shape), np.ones(b_shape))
+
+
+# TODO : AI stub
+@pytest.mark.parametrize(
+    "a_shape, b_shape, out_batch_shape",
+    [
+        # Claude: *batch binds to the running broadcast, not the first argument
+        ((4, 1), (1, 5), (4, 1)),
+        ((4, 1), (1, 5), (1, 5)),
+        ((4, 5), (4, 5), (1, 5)),
+        ((4, 5), (3,), (4, 5)),
+    ],
+)
+def test_jaxtyping_rejects_non_broadcast_return(a_shape, b_shape, out_batch_shape):
+    with pytest.raises(TypeCheckError):
+        _broadcast_contract(out_batch_shape)(np.ones(a_shape), np.ones(b_shape))
 
 
 # TODO : AI stub

@@ -77,10 +77,10 @@ def elliptical_boundary_crossings(
 
 @jaxtyped(typechecker=beartype)
 def gold_hoyle(
-    x: Real[np.ndarray, "*batch"] | float,
-    y: Real[np.ndarray, "*batch"] | float,
-    B0: float,
-    T0: float,
+    x: Real[np.ndarray, "#*batch"] | float,
+    y: Real[np.ndarray, "#*batch"] | float,
+    B0: Real[np.ndarray, "#*batch"] | float,
+    T0: Real[np.ndarray, "#*batch"] | float,
 ) -> Float[np.ndarray, "*batch 3"]:
     """Evaluate the Gold-Hoyle (uniform-twist) flux rope model.
 
@@ -125,10 +125,10 @@ def gold_hoyle(
 
 @jaxtyped(typechecker=beartype)
 def lundquist(
-    x: Real[np.ndarray, "*batch"] | float,
-    y: Real[np.ndarray, "*batch"] | float,
-    alpha: float,
-    B0: float,
+    x: Real[np.ndarray, "#*batch"] | float,
+    y: Real[np.ndarray, "#*batch"] | float,
+    alpha: Real[np.ndarray, "#*batch"] | float,
+    B0: Real[np.ndarray, "#*batch"] | float,
 ) -> Float[np.ndarray, "*batch 3"]:
     """Evaluate the Lundquist (linear force-free) flux rope model.
 
