@@ -159,7 +159,7 @@ def detect_flux_ropes(
     )
 
     # accumulates across window sizes: one for each window size, then combined
-    output_datasets = []
+    output_datasets: list[xarray.Dataset] = []
 
     # convert to plain ints
     window_lengths = [int(length) for length in window_lengths]
@@ -322,7 +322,7 @@ def _detect_for_window_length(
             mask, results = stage(batch, batch_data)
             batch.update(results)
             passed.append(batch[mask])
-        remaining_sliding_windows = torch.cat(passed)
+        remaining_sliding_windows = TensorDict.cat(passed)
 
     is_new = torch.zeros(
         len(remaining_sliding_windows), dtype=torch.bool, device=windows["start"].device
@@ -558,13 +558,12 @@ def _downsample_and_window(
             downsampled samples. Indexing it with a tensor of window indices
             copies just those windows.
     """
-    downsample_factor = (
-        1
-        if max_processing_resolution is None
-        else max(nominal_window_length / max_processing_resolution, 1)
-    )
+    if (
+        max_processing_resolution is not None
+        and nominal_window_length > max_processing_resolution
+    ):
+        downsample_factor = nominal_window_length / max_processing_resolution
 
-    if downsample_factor > 1:
         # first, bring within a factor of 2 to max_processing_resolution
         kernel_size = math.floor(downsample_factor)
 
@@ -580,12 +579,15 @@ def _downsample_and_window(
             ),
             batch_size=[],
         )
+        # apply only returns None when called with inplace=True
+        assert downsampled_timeseries is not None
 
         # the new length isn't known before the op runs, so apply it
         # unbatched and then take the batch size from the first dim
         downsampled_timeseries = downsampled_timeseries.auto_batch_size_(batch_dims=1)
         window_length = max_processing_resolution
     else:
+        downsample_factor = 1
         downsampled_timeseries = original_timeseries
         window_length = nominal_window_length
 
@@ -599,7 +601,7 @@ def _downsample_and_window(
         torch.arange(n_window, device=downsampled_timeseries.device)
         * window_step
         * downsample_factor
-    ).to(int)
+    ).to(torch.long)
 
     # generate the sliding windows as a tensor view, which is only actually loaded into memory when copied on demand
     window_samples = downsampled_timeseries.apply(
@@ -930,7 +932,7 @@ def _is_good_vertical_component(
         stride=1,
     )
 
-    is_sign_change = (torch.diff(torch.sign(smoothed)) != 0).to(int)
+    is_sign_change = (torch.diff(torch.sign(smoothed)) != 0).to(torch.long)
 
     single_stationary_point = torch.sum(is_sign_change, dim=-1) == 1
 
