@@ -34,6 +34,8 @@ def detect_flux_ropes(
     window_steps: Sequence[int] | Integer[np.ndarray | Tensor, " _"],
     sample_spacing: float,
     magnetic_field_gradient: Real[np.ndarray | Tensor, "n 3 3"] | None = None,
+    interpolated: Bool[np.ndarray | Tensor, " n"] | None = None,
+    max_interpolated_fraction: float = 0.1,
     threshold_frame_quality: float = 0.95,
     threshold_diff: float = 0.3,
     threshold_fit: float = 0.3,
@@ -70,6 +72,14 @@ def detect_flux_ropes(
     magnetic_field_gradient : array_like, shape (N, 3, 3), optional
         Magnetic field gradient tensors in nT/km. If not given, the output
         ``minrmsdd`` is NaN.
+    interpolated : array_like of bool, shape (N,), optional
+        Which samples were missing and filled in (e.g. by interpolation) before
+        detection. Windows with ``max_interpolated_fraction`` or more of these
+        samples are skipped, so that they cannot block overlapping shorter windows.
+        The fraction is evaluated after downsampling, so it is approximate; filter
+        the output again with the exact fraction if needed.
+    max_interpolated_fraction : float, default 0.1
+        See ``interpolated``.
     threshold_frame_quality : float, default 0.95
         Minimum correlation coefficient for the HT frame (Khabrov and Sonnerup,
         1998).
@@ -153,6 +163,13 @@ def detect_flux_ropes(
         "Data contains missing values (nan). PyMFR does not automatically handle missing values. Instead, please keep track of which data points contain nans beforehand, interpolate or fill, and then remove flux ropes with intervals containing too many NaNs."
     )
 
+    # Claude: a float copy so that downsampling averages it into the window's interpolated fraction
+    interpolated_fraction = (
+        torch.zeros(len(magnetic_field), dtype=data.dtype, device=data.device)
+        if interpolated is None
+        else torch.as_tensor(interpolated, device=data.device).to(data.dtype)
+    )
+
     # contains_existing keeps track of samples that were already confirmed as MFRs
     # for longer window lengths so that shorter windows do not attempt to overwrite them
     # initialized to all 0
@@ -180,6 +197,8 @@ def detect_flux_ropes(
         output = _detect_for_window_length(
             data=data,
             contains_existing=contains_existing,
+            interpolated_fraction=interpolated_fraction,
+            max_interpolated_fraction=max_interpolated_fraction,
             nominal_window_length=nominal_window_length,
             nominal_window_step=nominal_window_step,
             batch_size=batch_size,
@@ -211,6 +230,8 @@ def _detect_for_window_length(
     *,
     data: TensorDict,
     contains_existing: Bool[Tensor, " n"],
+    interpolated_fraction: Float[Tensor, " n"],
+    max_interpolated_fraction: float,
     nominal_window_length: int,
     nominal_window_step: int,
     batch_size: int,
@@ -233,6 +254,7 @@ def _detect_for_window_length(
             magnetic_field=data["magnetic_field"], window_length=nominal_window_length
         ),
         overlaps=contains_existing.to(data.dtype),
+        interpolated_fraction=interpolated_fraction,
         batch_size=data.batch_size,
         device=data.device,
     )
@@ -265,11 +287,15 @@ def _detect_for_window_length(
 
     # first, filter out windows
     # where there is overlap with already-detected events,
-    # or the magnetic field is not smooth enough
+    # the magnetic field is not smooth enough,
+    # or too much of the data was filled in
     window_overlaps = windows["samples", "overlaps"].amax(dim=1) > 0
     window_smoothness = windows["samples", "smooth_angles"].mean(dim=1)
+    window_interpolated = windows["samples", "interpolated_fraction"].mean(dim=1)
     remaining_sliding_windows = remaining_sliding_windows[
-        (~window_overlaps) & (window_smoothness >= 0.98)
+        (~window_overlaps)
+        & (window_smoothness >= 0.98)
+        & (window_interpolated < max_interpolated_fraction)
     ]
 
     # stages of expensive batch processing,
